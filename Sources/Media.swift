@@ -89,6 +89,25 @@ enum Media {
         try export(src, to: dst, preset: AVAssetExportPresetPassthrough, comment: comment)
     }
 
+    /// 分開下載的畫面和聲音合成一個 mp4，不重新編碼
+    static func mux(video: URL, audio: URL, to dst: URL) throws {
+        try? FileManager.default.removeItem(at: dst)
+        try wait {
+            let v = AVURLAsset(url: video), a = AVURLAsset(url: audio)
+            guard let vt = try await v.loadTracks(withMediaType: .video).first else { throw MediaError.unsupported }
+            guard let at = try await a.loadTracks(withMediaType: .audio).first else { throw MediaError.noAudio }
+            // YouTube 的分段 mp4 畫面長度 AVFoundation 會讀成兩倍，兩條都照聲音的長度剪
+            let range = try await at.load(.timeRange)
+            let comp = AVMutableComposition()
+            try comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)?
+                .insertTimeRange(range.intersection(try await vt.load(.timeRange)), of: vt, at: .zero)
+            try comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)?
+                .insertTimeRange(range, of: at, at: .zero)
+            guard let session = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else { throw MediaError.unsupported }
+            try await session.export(to: dst, as: .mp4)
+        }
+    }
+
     /// 轉成 AAC m4a（匯入影片或其他格式）
     static func convertToM4A(_ src: URL, to dst: URL) throws {
         try export(src, to: dst, preset: AVAssetExportPresetAppleM4A, comment: nil)

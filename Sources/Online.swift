@@ -29,10 +29,11 @@ enum Online {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ytdlp)
     }
 
-    /// AVFoundation 讀不了 webm／opus，只挑 m4a、mp3，再不行拿 mp4 影片（匯入時會抽出聲音）
+    /// AVFoundation 讀不了 webm／opus、也沒有 ffmpeg 可以合併：有影片的（YouTube）分開抓 720p H.264 畫面和 m4a 聲音，自己合成 mp4，
+    /// 播放時才有畫面可以疊字幕；沒影片的只挑 m4a、mp3，再不行拿單檔 mp4 影片
     private static func run(_ link: URL, into dir: URL, title: @escaping (String) -> Void, progress: @escaping (Double) -> Void) throws -> URL {
-        var last = ""
-        let (status, errors) = try exec(["--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/best[ext=mp4]",
+        var files: [String] = []
+        let (status, errors) = try exec(["--no-playlist", "-f", "(bv*[vcodec^=avc1][height<=720][ext=mp4],ba[ext=m4a])/bestaudio[ext=m4a]/bestaudio[ext=mp3]/best[ext=mp4]",
                             "--newline", "--progress", "--progress-template", "download:%(progress.downloaded_bytes)s/%(progress.total_bytes,progress.total_bytes_estimate)s",
                             "--print", "before_dl:title\t%(title)s", "--print", "after_move:filepath", "-o", dir.path + "/%(title).150B.%(ext)s", link.absoluteString]) { line in
             let parts = line.split(separator: "/")
@@ -40,12 +41,18 @@ enum Online {
                 title(String(line.dropFirst(6)))
             } else if parts.count == 2, let done = Double(parts[0]), let total = Double(parts[1]), total > 0 {
                 progress(min(done / total, 1))
-            } else if !line.isEmpty {
-                last = line
+            } else if FileManager.default.fileExists(atPath: line) {
+                files.append(line)
             }
         }
-        guard status == 0, FileManager.default.fileExists(atPath: last) else { throw OnlineError.failed(errors) }
-        return URL(fileURLWithPath: last)
+        guard status == 0, let last = files.last else { throw OnlineError.failed(errors) }
+        guard files.count == 2 else { return URL(fileURLWithPath: last) }
+        // 合成的檔名跟畫面檔一樣（匯入後的名字），放在子資料夾免得撞名
+        let video = URL(fileURLWithPath: files[0])
+        let out = dir.appendingPathComponent("merged").appendingPathComponent(video.lastPathComponent)
+        try FileManager.default.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Media.mux(video: video, audio: URL(fileURLWithPath: files[1]), to: out)
+        return out
     }
 
     /// 執行 yt-dlp，stdout 一行一行交給 line；回傳結束碼和 stderr 裡的 ERROR 訊息
