@@ -147,13 +147,16 @@ final class Library: ObservableObject {
     func transcribe(_ url: URL, engine: Transcriber.Engine? = nil) {
         if let s = status[url], !isFailed(s) { return }
         status[url] = .queued
+        let engine = engine ?? .current
         Transcriber.queue.async {
+            let started = Date()
+            Log.write("transcribe start: \(url.lastPathComponent) (\(Int(Self.duration(url)))s, \(engine))")
             // 輪到了就算在轉：解碼、VAD、載入模型要一陣子才有第一個進度，不然長的檔案會一直顯示排隊中
             DispatchQueue.main.async { self.status[url] = .transcribing(0, remaining: nil) }
             // 速度從第一個進度開始算：前面解碼、找說話段落只做一次，算進去會把剩下的時間估太多
             nonisolated(unsafe) var first: (at: Date, p: Double)?
             let result = Result {
-                try Transcriber.transcribe(url, engine: engine ?? .current) { p in
+                try Transcriber.transcribe(url, engine: engine) { p in
                     DispatchQueue.main.async {
                         let now = Date()
                         let f = first ?? (now, p)
@@ -164,12 +167,23 @@ final class Library: ObservableObject {
                     }
                 }
             }
+            switch result {
+            case .success: Log.write("transcribe done: \(url.lastPathComponent) in \(Int(Date().timeIntervalSince(started)))s")
+            case .failure(let e): Log.write("transcribe failed: \(url.lastPathComponent) after \(Int(Date().timeIntervalSince(started)))s — \(e)")
+            }
             DispatchQueue.main.async {
                 switch result {
                 case .success:
                     self.status[url] = nil
                     self.revision += 1
-                case .failure(let e): self.status[url] = .failed("\(e)")
+                case .failure(let e):
+                    self.status[url] = .failed("\(e)")
+                    // 額度用完：時間到了自動接著轉（轉好的段落已經存著）
+                    if let limited = e as? CloudTranscriber.RateLimited {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, limited.resumeAt.timeIntervalSinceNow)) {
+                            if let s = self.status[url], self.isFailed(s) { self.transcribe(url, engine: engine) }
+                        }
+                    }
                 }
                 self.onTranscribed?(url, result)
             }
@@ -214,6 +228,7 @@ final class Library: ObservableObject {
                         self.transcribe(dest)
                     }
                 } catch {
+                    Log.write("import failed: \(src.lastPathComponent) — \(error)")
                     DispatchQueue.main.async { self.onTranscribed?(src, .failure(error)) }
                 }
             }

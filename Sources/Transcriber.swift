@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 用 whisper.cpp 轉文字、sherpa-onnx 分說話者，結果存成 Transcript（同時匯出 .srt、.txt）。
@@ -41,44 +42,56 @@ enum Transcriber {
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        var t: Transcript
-        let channels = try Media.decode16k(audio)
-        let wav = { (name: String, pcm: [Float]) throws -> (wav: URL, pcm: [Float]) in
-            let url = tmp.appendingPathComponent(name).appendingPathExtension("wav")
-            try Media.writeWav(pcm, to: url)
-            return (url, pcm)
+        // 雲端轉錄被額度擋下時，做好的段落、說話段落、分說話者的結果先存在這裡，下次從斷點接著做
+        let resume = resumeDir(audio, engine)
+        var diarizing: [Pending] = []
+        do {
+            var t: Transcript
+            let channels = try Media.decode16k(audio)
+            let wav = { (name: String, pcm: [Float]) throws -> (wav: URL, pcm: [Float]) in
+                let url = tmp.appendingPathComponent(name).appendingPathExtension("wav")
+                try Media.writeWav(pcm, to: url)
+                return (url, pcm)
+            }
+            // 標記可能跟著轉檔被複製到單聲道檔，所以也要確認是雙聲道
+            let tagged = try Media.info(audio).comment == tag && channels.count == 2
+            let mic = tagged ? try wav("mic", channels[0]) : nil
+            let tab = tagged ? try wav("tab", channels[1]) : nil
+            let tabDB = tab.map { levels($0.pcm) } ?? []
+            // 瀏覽器聲道整場沒聲音＝只錄了麥克風（主動開始錄音），麥克風裡的人要靠分說話者
+            if let mic, let tab, (tabDB.max() ?? -120) > -50 {
+                let turns = diarizeInBackground(tab.wav, cache: resume)
+                diarizing.append(turns)
+                let micDB = levels(mic.pcm)
+                let heard = try recognize(tab, engine: engine, cache: resume) { progress($0 * 0.6) }
+                // 麥克風比瀏覽器小聲的句子是旁人或喇叭漏進麥克風的聲音，不是我。
+                // 只跟瀏覽器有人說話的時間比：分頁放著音樂、影片之類沒人講話的聲音時，我的話不能被當成漏音丟掉
+                let speechDB = spoken(tabDB, heard)
+                let me = try recognize(mic, engine: engine, cache: resume) { progress(0.6 + $0 * 0.3) }
+                    .filter { micLouder(micDB, speechDB, $0) }
+                // 跟我說的話重複的：我的聲音被對方那邊的麥克風（例如同一間的同事）收進去又傳回來
+                let others = heard.filter { o in !me.contains { echoes(o, of: $0) } }
+                let who = label(others, turns: try turns.wait(), prefix: "them", single: L("對方", "Them"))
+                t = Transcript(segments: me.map { .init(start: $0.start, end: $0.end, speaker: "me", text: $0.text) } + who.segments,
+                               speakers: who.names.merging(["me": L("我", "Me")]) { a, _ in a })
+            } else {
+                let mono = try mic ?? wav("mono", channels.count == 2 ? zip(channels[0], channels[1]).map { ($0 + $1) / 2 } : channels[0])
+                let turns = diarizeInBackground(mono.wav, cache: resume)
+                diarizing.append(turns)
+                let lines = try recognize(mono, engine: engine, cache: resume) { progress($0 * 0.9) }
+                let who = label(lines, turns: try turns.wait(), prefix: "s", single: "")
+                t = Transcript(segments: who.segments, speakers: who.names)
+            }
+            t.segments.sort { $0.start < $1.start }
+            try t.save(for: audio)
+            if let resume { try? FileManager.default.removeItem(at: resume) }
+            progress(1)
+            return t
+        } catch {
+            // 額度擋下：分說話者讓它在背景做完存起來，下次直接用；其他錯誤就停掉，不要白白佔著 CPU
+            if !(error is CloudTranscriber.RateLimited) { diarizing.forEach { $0.cancel() } }
+            throw error
         }
-        // 標記可能跟著轉檔被複製到單聲道檔，所以也要確認是雙聲道
-        let tagged = try Media.info(audio).comment == tag && channels.count == 2
-        let mic = tagged ? try wav("mic", channels[0]) : nil
-        let tab = tagged ? try wav("tab", channels[1]) : nil
-        let tabDB = tab.map { levels($0.pcm) } ?? []
-        // 瀏覽器聲道整場沒聲音＝只錄了麥克風（主動開始錄音），麥克風裡的人要靠分說話者
-        if let mic, let tab, (tabDB.max() ?? -120) > -50 {
-            let turns = diarizeInBackground(tab.wav)
-            let micDB = levels(mic.pcm)
-            let heard = try recognize(tab, engine: engine) { progress($0 * 0.6) }
-            // 麥克風比瀏覽器小聲的句子是旁人或喇叭漏進麥克風的聲音，不是我。
-            // 只跟瀏覽器有人說話的時間比：分頁放著音樂、影片之類沒人講話的聲音時，我的話不能被當成漏音丟掉
-            let speechDB = spoken(tabDB, heard)
-            let me = try recognize(mic, engine: engine) { progress(0.6 + $0 * 0.3) }
-                .filter { micLouder(micDB, speechDB, $0) }
-            // 跟我說的話重複的：我的聲音被對方那邊的麥克風（例如同一間的同事）收進去又傳回來
-            let others = heard.filter { o in !me.contains { echoes(o, of: $0) } }
-            let who = label(others, turns: try turns.wait(), prefix: "them", single: L("對方", "Them"))
-            t = Transcript(segments: me.map { .init(start: $0.start, end: $0.end, speaker: "me", text: $0.text) } + who.segments,
-                           speakers: who.names.merging(["me": L("我", "Me")]) { a, _ in a })
-        } else {
-            let mono = try mic ?? wav("mono", channels.count == 2 ? zip(channels[0], channels[1]).map { ($0 + $1) / 2 } : channels[0])
-            let turns = diarizeInBackground(mono.wav)
-            let lines = try recognize(mono, engine: engine) { progress($0 * 0.9) }
-            let who = label(lines, turns: try turns.wait(), prefix: "s", single: "")
-            t = Transcript(segments: who.segments, speakers: who.names)
-        }
-        t.segments.sort { $0.start < $1.start }
-        try t.save(for: audio)
-        progress(1)
-        return t
     }
 
     /// 語音輸入：一小段麥克風錄音轉成一段文字，不分說話者、不存檔
@@ -96,10 +109,12 @@ enum Transcriber {
         }
     }
 
-    private static func recognize(_ audio: (wav: URL, pcm: [Float]), engine: Engine, language: Settings.TranscriptLanguage = Settings.transcriptLanguage, progress: @escaping (Double) -> Void) throws -> [Line] {
+    private static func recognize(_ audio: (wav: URL, pcm: [Float]), engine: Engine, language: Settings.TranscriptLanguage = Settings.transcriptLanguage, cache: URL? = nil, progress: @escaping (Double) -> Void) throws -> [Line] {
         let model: Models.Model
         switch engine {
-        case .cloud(let service, let id): return try CloudTranscriber.recognize(audio.pcm, wav: audio.wav, service: service, model: id, language: language, progress: progress)
+        case .cloud(let service, let id):
+            return try CloudTranscriber.recognize(audio.pcm, wav: audio.wav, service: service, model: id, language: language,
+                                                  cache: cache?.appendingPathComponent(audio.wav.deletingPathExtension().lastPathComponent), progress: progress)
         case .local(let m): model = m
         }
         let out = audio.wav.deletingPathExtension()
@@ -144,9 +159,27 @@ enum Transcriber {
     private final class Pending {
         private let group = DispatchGroup()
         private var result: Result<[Turn], Error> = .success([])
-        init(_ work: @escaping () throws -> [Turn]) {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+        init(_ work: @escaping (Pending) throws -> [Turn]) {
             group.enter()
-            DispatchQueue.global().async { self.result = Result(catching: work); self.group.leave() }
+            DispatchQueue.global().async { self.result = Result { try work(self) }; self.group.leave() }
+        }
+        /// 轉錄失敗時停掉還在跑的 sherpa-diarize
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let p = process
+            lock.unlock()
+            p?.terminate()
+        }
+        func started(_ p: Process) {
+            lock.lock()
+            process = p
+            let stop = cancelled
+            lock.unlock()
+            if stop { p.terminate() }
         }
         func wait() throws -> [Turn] {
             group.wait()
@@ -155,18 +188,36 @@ enum Transcriber {
     }
 
     /// sherpa-onnx 跑 CPU、whisper 跑 GPU，兩個同時跑
-    private static func diarizeInBackground(_ wav: URL) -> Pending {
-        Pending {
+    private static func diarizeInBackground(_ wav: URL, cache: URL?) -> Pending {
+        let saved = cache?.appendingPathComponent("turns-\(wav.deletingPathExtension().lastPathComponent).json")
+        return Pending { pending in
+            if let saved, let data = try? Data(contentsOf: saved), let rows = try? JSONDecoder().decode([[Double]].self, from: data) {
+                return rows.map { ($0[0], $0[1], Int($0[2])) }
+            }
             let out = try run(diarizer, ["--segmentation.pyannote-model=\(segmentationModel)", "--embedding.model=\(embeddingModel)",
                                          "--segmentation.num-threads=4", "--embedding.num-threads=4",
-                                         "--clustering.cluster-threshold=\(clusterThreshold)", wav.path])
+                                         "--clustering.cluster-threshold=\(clusterThreshold)", wav.path], started: pending.started)
             // 每行「0.318 -- 6.865 speaker_00」
-            return out.split(separator: "\n").compactMap { line in
+            let turns: [Turn] = out.split(separator: "\n").compactMap { line in
                 let f = line.split(separator: " ")
                 guard f.count == 4, let s = Double(f[0]), let e = Double(f[2]), f[3].hasPrefix("speaker_"), let c = Int(f[3].dropFirst(8)) else { return nil }
                 return (s, e, c)
             }
+            if let saved {
+                try? FileManager.default.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? JSONEncoder().encode(turns.map { [$0.start, $0.end, Double($0.cluster)] }).write(to: saved)
+            }
+            return turns
         }
+    }
+
+    /// 同一個檔案、同樣的服務和設定才接著用之前存的結果
+    private static func resumeDir(_ audio: URL, _ engine: Engine) -> URL? {
+        guard case .cloud(let service, let model) = engine else { return nil }
+        let size = (try? audio.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let key = [audio.path, "\(size)", service.rawValue, model, Settings.transcriptLanguage.rawValue, Settings.vocabularyPrompt ?? "", clusterThreshold].joined(separator: "|")
+        let hash = SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return URL(fileURLWithPath: dir).appendingPathComponent("resume/" + hash)
     }
 
     /// 好記又不會跟真名搞混的暫時名字，使用者在逐字稿裡改成真名
@@ -281,7 +332,8 @@ enum Transcriber {
 
 /// 跑外部指令，回傳 stdout；stderr 一行一行交給 onStderr。給了 onStdout 就改成 stdout 一行一行交給它，回傳空字串
 @discardableResult
-func run(_ tool: String, _ args: [String], onStdout: ((String) -> Void)? = nil, onStderr: ((String) -> Void)? = nil) throws -> String {
+/// started：拿到 Process，要中途停掉時用
+func run(_ tool: String, _ args: [String], onStdout: ((String) -> Void)? = nil, onStderr: ((String) -> Void)? = nil, started: ((Process) -> Void)? = nil) throws -> String {
     let p = Process()
     let out = Pipe(), err = Pipe()
     p.executableURL = URL(fileURLWithPath: tool)
@@ -289,10 +341,14 @@ func run(_ tool: String, _ args: [String], onStdout: ((String) -> Void)? = nil, 
     p.standardOutput = out
     p.standardError = err
     var pending = ""
+    // 失敗時把最後幾行 stderr 寫進 log
+    var tail: [String] = []
     err.fileHandleForReading.readabilityHandler = { h in
         pending += String(decoding: h.availableData, as: UTF8.self)
         while let r = pending.firstIndex(where: { $0 == "\n" || $0 == "\r" }) {
-            onStderr?(String(pending[..<r]))
+            let line = String(pending[..<r])
+            if !line.isEmpty { tail = Array((tail + [line]).suffix(15)) }
+            onStderr?(line)
             pending = String(pending[pending.index(after: r)...])
         }
     }
@@ -307,11 +363,19 @@ func run(_ tool: String, _ args: [String], onStdout: ((String) -> Void)? = nil, 
         }
     }
     try p.run()
+    started?(p)
     let data = onStdout == nil ? out.fileHandleForReading.readDataToEndOfFile() : Data()
     p.waitUntilExit()
     out.fileHandleForReading.readabilityHandler = nil
     err.fileHandleForReading.readabilityHandler = nil
-    if p.terminationStatus != 0 { throw TranscribeError.tool((tool as NSString).lastPathComponent, p.terminationStatus) }
+    if p.terminationStatus != 0 {
+        let name = (tool as NSString).lastPathComponent
+        // 被我們自己停掉的（SIGTERM）不算出錯
+        if !(p.terminationReason == .uncaughtSignal && p.terminationStatus == SIGTERM) {
+            Log.write("\(name) exited \(p.terminationStatus) (\(p.terminationReason == .uncaughtSignal ? "signal" : "exit"))\n  " + tail.joined(separator: "\n  "))
+        }
+        throw TranscribeError.tool(name, p.terminationStatus)
+    }
     return String(decoding: data, as: UTF8.self)
 }
 

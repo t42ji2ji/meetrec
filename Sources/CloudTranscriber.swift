@@ -76,15 +76,33 @@ enum CloudTranscriber {
         var description: String { L("\(service.name) 轉錄失敗：\(message)", "\(service.name) transcription failed: \(message)") }
     }
 
+    /// 額度用完要等一陣子：不空等，馬上停下來，轉好的段落已經存著，時間到了從斷點接著轉
+    struct RateLimited: Error, CustomStringConvertible {
+        let service: TranscriptionService
+        let resumeAt: Date
+        var description: String {
+            let time = resumeAt.formatted(date: .omitted, time: .shortened)
+            return L("\(service.name) 的額度暫時用完。轉好的部分已經存著，\(time) 會自動接著轉。",
+                     "\(service.name) usage limit reached. The part already transcribed is saved; it picks up again at \(time).")
+        }
+    }
+
+    /// 429 最多在這裡等這麼久，再久就直接停下來
+    static let maxWait = 60.0
+
+    private struct Piece: Codable { let start: Double, end: Double, text: String }
+
     /// 上傳上限 25 MB；16 kHz 16-bit 單聲道一秒 32 KB，一段 10 分鐘約 19 MB
     static let pieceSeconds = 600
 
-    /// 切成幾段依序上傳，時間接回整段的位置。在 Transcriber.queue 上跑，直接同步等回應
-    static func recognize(_ pcm: [Float], wav: URL, service: TranscriptionService, model: String, language: Settings.TranscriptLanguage, progress: (Double) -> Void) throws -> [(start: Double, end: Double, text: String)] {
+    /// 切成幾段依序上傳，時間接回整段的位置。在 Transcriber.queue 上跑，直接同步等回應。
+    /// cache：每段轉好就存一份，重來時已經有的段落不再上傳
+    static func recognize(_ pcm: [Float], wav: URL, service: TranscriptionService, model: String, language: Settings.TranscriptLanguage, cache: URL? = nil, progress: (Double) -> Void) throws -> [(start: Double, end: Double, text: String)] {
         guard let key = service.apiKey else {
             throw Failure(service: service, message: L("還沒設定 API key，到設定 › 轉錄填入", "No API key yet. Add one in Settings › Transcription."))
         }
-        let (speech, regions) = try voiced(pcm, wav: wav)
+        if let cache { try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true) }
+        let (speech, regions) = try voiced(pcm, wav: wav, cache: cache)
         // 片段接起來之後的時間 → 原本錄音裡的時間
         let original = { (t: Double) -> Double in
             let sample = Int(t * 16000)
@@ -96,7 +114,15 @@ enum CloudTranscriber {
         while start < speech.count {
             let end = cut(speech, after: start)
             let offset = Double(start) / 16000
-            for s in try transcribe(Array(speech[start..<end]), service: service, model: model, language: language, key: key) {
+            let saved = cache?.appendingPathComponent("\(start)-\(end).json")
+            let piece: [(start: Double, end: Double, text: String)]
+            if let saved, let data = try? Data(contentsOf: saved), let rows = try? JSONDecoder().decode([Piece].self, from: data) {
+                piece = rows.map { ($0.start, $0.end, $0.text) }
+            } else {
+                piece = try transcribe(Array(speech[start..<end]), service: service, model: model, language: language, key: key)
+                if let saved { try? JSONEncoder().encode(piece.map { Piece(start: $0.start, end: $0.end, text: $0.text) }).write(to: saved) }
+            }
+            for s in piece {
                 lines.append((original(offset + s.start), original(offset + s.end), s.text))
             }
             start = end
@@ -108,9 +134,16 @@ enum CloudTranscriber {
     /// 只留有人講話的片段接起來上傳，跟本機版一樣用 Silero VAD 判斷：
     /// 自動偵測語言只聽每段開頭 30 秒，開頭是雜音會判錯語言、整段翻成英文；沒人講話的地方 whisper 也會編字，還白白用掉額度。
     /// 前後各留 0.2 秒；停不到 1 秒的接回原音（不然一句話會被切成好幾行），停更久的換成 1 秒靜音，whisper 才會在那裡斷句
-    private static func voiced(_ pcm: [Float], wav: URL) throws -> (speech: [Float], regions: [(from: Int, joined: Int, count: Int)]) {
-        // 每行「Speech segment 0: start = 87111.00, end = 87142.00」，單位 10 毫秒
-        let out = try run(Transcriber.vad, ["-vm", Transcriber.vadModel, "-np", "-f", wav.path])
+    private static func voiced(_ pcm: [Float], wav: URL, cache: URL?) throws -> (speech: [Float], regions: [(from: Int, joined: Int, count: Int)]) {
+        // 每行「Speech segment 0: start = 87111.00, end = 87142.00」，單位 10 毫秒。長的檔案要跑好幾分鐘，存起來重來時不用再跑
+        let saved = cache?.appendingPathComponent("vad.txt")
+        let out: String
+        if let saved, let s = try? String(contentsOf: saved, encoding: .utf8) {
+            out = s
+        } else {
+            out = try run(Transcriber.vad, ["-vm", Transcriber.vadModel, "-np", "-f", wav.path])
+            if let saved { try? out.write(to: saved, atomically: true, encoding: .utf8) }
+        }
         let spans = out.split(separator: "\n").compactMap { line -> (Int, Int)? in
             guard let m = line.firstMatch(of: #/start = ([\d.]+), end = ([\d.]+)/#), let a = Double(m.1), let b = Double(m.2) else { return nil }
             return (max(0, Int((a / 100 - 0.2) * 16000)), min(pcm.count, Int((b / 100 + 0.2) * 16000)))
@@ -190,13 +223,27 @@ enum CloudTranscriber {
                 }
             }
             lastError = error?.localizedDescription ?? errorMessage(data, status)
+            let retryAfter = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "retry-after")
+            Log.write("\(service.name) \(model) attempt \(attempt + 1): HTTP \(status)\(retryAfter.map { ", retry-after \($0)" } ?? "") — \(lastError)")
             // 金鑰錯、檔案有問題重試也沒用
             if [400, 401, 403, 404, 413].contains(status) { break }
-            // 免費額度用完會回 429 並告訴你等多久；其他錯誤（伺服器忙、斷線）就漸漸拉長再試
-            let wait = status == 429 ? Double((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "retry-after") ?? "") ?? 20 : Double(2 << attempt)
-            Thread.sleep(forTimeInterval: min(wait, 120))
+            // 額度用完會回 429 並說要等多久（retry-after，或訊息裡的「try again in 7m12.5s」）；要等很久就直接停，不空等
+            if status == 429 {
+                let wait = Double(retryAfter ?? "") ?? waitTime(lastError) ?? 20
+                if wait > maxWait { throw RateLimited(service: service, resumeAt: Date().addingTimeInterval(wait + 5)) }
+                Thread.sleep(forTimeInterval: wait)
+                continue
+            }
+            // 其他錯誤（伺服器忙、斷線）就漸漸拉長再試
+            Thread.sleep(forTimeInterval: min(Double(2 << attempt), 120))
         }
         throw Failure(service: service, message: lastError)
+    }
+
+    /// 「Please try again in 1h2m7.5s」→ 秒數
+    static func waitTime(_ message: String) -> Double? {
+        guard let m = message.firstMatch(of: #/try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/#), m.output.0.count > "try again in ".count else { return nil }
+        return (m.1.flatMap { Double($0) } ?? 0) * 3600 + (m.2.flatMap { Double($0) } ?? 0) * 60 + (m.3.flatMap { Double($0) } ?? 0)
     }
 
     private static func send(_ request: URLRequest) -> (Data, URLResponse?, Error?) {

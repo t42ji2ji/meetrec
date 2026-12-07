@@ -100,6 +100,7 @@ enum Online {
         out.fileHandleForReading.readabilityHandler = nil
         if !buffer.isEmpty { line(String(decoding: buffer, as: UTF8.self)) }
         let errors = String(decoding: stderr, as: UTF8.self).split(separator: "\n").filter { $0.hasPrefix("ERROR") }.joined(separator: "\n")
+        if p.terminationStatus != 0 { Log.write("yt-dlp exited \(p.terminationStatus): \(args.last ?? "")\n  \(errors)") }
         return (p.terminationStatus, errors)
     }
 
