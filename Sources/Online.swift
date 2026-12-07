@@ -18,6 +18,28 @@ enum Online {
         }
     }
 
+    /// 預覽：標題、縮圖、長度，和可以直接串流的網址（有影片時是 480p 畫面、m4a 聲音兩條）。在背景執行緒呼叫
+    static func preview(_ link: URL) throws -> LinkPreview {
+        try installYtdlp()
+        let target = link.host?.hasSuffix("spotify.com") == true ? try applePodcastsURL(forSpotify: link) : link
+        var json = Data()
+        let (status, errors) = try exec(["--no-playlist", "--no-warnings", "-j", "-f", "(bv*[vcodec^=avc1][height<=480][ext=mp4][protocol^=http]+ba[ext=m4a][protocol^=http])/best[ext=mp4][vcodec^=avc1][acodec!=none]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
+                                         target.absoluteString]) { json.append(Data($0.utf8)) }
+        guard status == 0 else { throw OnlineError.failed(errors) }
+        struct Info: Decodable {
+            struct Format: Decodable { let url: URL; let vcodec: String?; let http_headers: [String: String]? }
+            let title: String
+            let uploader: String?, channel: String?, series: String?, duration: Double?, thumbnail: URL?
+            let url: URL?, vcodec: String?, http_headers: [String: String]?
+            let requested_formats: [Format]?
+        }
+        let info = try JSONDecoder().decode(Info.self, from: json)
+        let formats = info.requested_formats ?? info.url.map { [Info.Format(url: $0, vcodec: info.vcodec, http_headers: info.http_headers)] } ?? []
+        return LinkPreview(title: info.title, uploader: info.uploader ?? info.channel ?? info.series, duration: info.duration, thumbnail: info.thumbnail,
+                           streams: formats.map(\.url), headers: formats.first?.http_headers ?? [:],
+                           hasVideo: formats.contains { ($0.vcodec ?? "none") != "none" })
+    }
+
     private static func installYtdlp() throws {
         guard !FileManager.default.isExecutableFile(atPath: ytdlp) else { return }
         let url = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos")!
@@ -116,6 +138,18 @@ enum Online {
         [("&amp;", "&"), ("&quot;", "\""), ("&#x27;", "'"), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">")]
             .reduce(s) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
     }
+}
+
+struct LinkPreview {
+    let title: String
+    let uploader: String?
+    let duration: Double?
+    let thumbnail: URL?
+    /// 一條是畫面聲音在一起；兩條是畫面、聲音分開
+    let streams: [URL]
+    /// Bilibili 要帶 Referer 才給抓
+    let headers: [String: String]
+    let hasVideo: Bool
 }
 
 enum OnlineError: Error, CustomStringConvertible {

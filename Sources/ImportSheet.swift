@@ -1,4 +1,5 @@
 import AppKit
+import AVKit
 import SwiftUI
 
 /// 匯入：拖檔案、選檔案，或貼 YouTube／Bilibili／X／Podcast 等網址
@@ -10,6 +11,7 @@ struct ImportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var link = ""
     @State private var dropping = false
+    @State private var preview: PreviewState?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -37,6 +39,17 @@ struct ImportSheet: View {
         .onAppear {
             // 剪貼簿裡剛好是網址就先填好
             if let s = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), s.hasPrefix("http"), !s.contains(" ") { link = s }
+        }
+        // 網址一變就抓預覽；打字中等一下再抓
+        .task(id: url) {
+            preview = nil
+            guard let url else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            preview = .loading
+            let result = await Task.detached { try? Online.preview(url) }.value
+            guard !Task.isCancelled else { return }
+            preview = result.map(PreviewState.ready) ?? .failed
         }
     }
 
@@ -76,6 +89,7 @@ struct ImportSheet: View {
             .padding(.vertical, 8)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.3)))
+            if let preview { PreviewCard(state: preview).id(url) }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 4), alignment: .leading, spacing: 8) {
                 ForEach(LinkSource.allCases, id: \.self) { s in
                     // 認出是哪個平台就只亮那個
@@ -105,6 +119,139 @@ struct ImportSheet: View {
         importLink(link)
         dismiss()
     }
+}
+
+private enum PreviewState {
+    case loading, ready(LinkPreview), failed
+}
+
+/// 網址的預覽：縮圖上按播放，影片就在這裡播，只有聲音的在下面出現播放列
+private struct PreviewCard: View {
+    let state: PreviewState
+    @State private var player: AVPlayer?
+    @State private var starting = false
+    @State private var playFailed = false
+    @State private var pulse = false
+
+    var body: some View {
+        switch state {
+        case .loading:
+            // 載入中：灰色骨架慢慢明暗，不轉圈
+            HStack(spacing: 12) {
+                RoundedRectangle(cornerRadius: 8).frame(width: 64, height: 64)
+                VStack(alignment: .leading, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 4).frame(width: 260, height: 12)
+                    RoundedRectangle(cornerRadius: 4).frame(width: 140, height: 10)
+                }
+            }
+            .foregroundStyle(Color.primary.opacity(pulse ? 0.12 : 0.05))
+            .animation(.easeInOut(duration: 0.8).repeatForever(), value: pulse)
+            .onAppear { pulse = true }
+            .help(L("正在讀取預覽", "Loading preview"))
+        case .failed:
+            Text(L("沒辦法預覽這個網址，還是可以試著下載", "No preview for this link, but importing may still work"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .ready(let p):
+            VStack(alignment: .leading, spacing: 10) {
+                if p.hasVideo {
+                    ZStack {
+                        if let player { PreviewPlayer(player: player, inline: false) } else { poster(p) }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    info(p)
+                } else {
+                    HStack(spacing: 12) {
+                        poster(p).frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 8))
+                        info(p)
+                    }
+                    if let player { PreviewPlayer(player: player, inline: true).frame(height: 40) }
+                }
+            }
+            .onDisappear { player?.pause() }
+        }
+    }
+
+    private func info(_ p: LinkPreview) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(p.title).font(.headline).lineLimit(2)
+            Text([p.uploader, p.duration.map(Transcript.clock)].compactMap { $0 }.joined(separator: " · "))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func poster(_ p: LinkPreview) -> some View {
+        ZStack {
+            Rectangle().fill(Color.primary.opacity(0.06))
+            AsyncImage(url: p.thumbnail) { $0.resizable().scaledToFill() } placeholder: { EmptyView() }
+            if !p.streams.isEmpty && player == nil {
+                Button { play(p) } label: {
+                    Image(systemName: playFailed ? "exclamationmark.triangle.fill" : "play.fill")
+                        .font(.system(size: p.hasVideo ? 20 : 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: p.hasVideo ? 52 : 32, height: p.hasVideo ? 52 : 32)
+                        .background(Circle().fill(.black.opacity(0.55)))
+                        .opacity(starting ? 0.5 : 1)
+                }
+                .buttonStyle(.plain)
+                .disabled(starting || playFailed)
+                .help(playFailed ? L("這個網址沒辦法在這裡播放", "This link can’t be played here") : L("播放預覽", "Play preview"))
+                .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+            }
+        }
+        .clipped()
+    }
+
+    private func play(_ p: LinkPreview) {
+        starting = true
+        Task {
+            if let item = try? await p.playerItem() {
+                let player = AVPlayer(playerItem: item)
+                self.player = player
+                player.play()
+            } else {
+                playFailed = true
+            }
+            starting = false
+        }
+    }
+}
+
+extension LinkPreview {
+    /// 一條直接播；畫面、聲音分開的兩條合成一個 composition 一起播
+    @MainActor
+    func playerItem() async throws -> AVPlayerItem {
+        let assets = streams.map { AVURLAsset(url: $0, options: ["AVURLAssetHTTPHeaderFieldsKey": headers]) }
+        guard assets.count == 2 else { return AVPlayerItem(asset: assets[0]) }
+        let video = try await assets[0].loadTracks(withMediaType: .video), audio = try await assets[1].loadTracks(withMediaType: .audio)
+        let length = min(try await assets[0].load(.duration), try await assets[1].load(.duration))
+        let composition = AVMutableComposition()
+        for track in video.prefix(1) + audio.prefix(1) {
+            try composition.addMutableTrack(withMediaType: track.mediaType, preferredTrackID: kCMPersistentTrackID_Invalid)?
+                .insertTimeRange(CMTimeRange(start: .zero, duration: length), of: track, at: .zero)
+        }
+        return AVPlayerItem(asset: composition)
+    }
+}
+
+private struct PreviewPlayer: NSViewRepresentable {
+    let player: AVPlayer
+    let inline: Bool
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.player = player
+        view.controlsStyle = inline ? .inline : .floating
+        view.videoGravity = .resizeAspect
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {}
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player?.pause() }
 }
 
 /// 實際用 yt-dlp 抓過、AVFoundation 讀得了的平台。Vimeo、Instagram、抖音要登入，TED、Niconico 抓不到，不列
